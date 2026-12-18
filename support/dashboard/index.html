@@ -72,7 +72,22 @@
   var PACK_NAMES = {
     petit_sac: 'Corde', bourse: 'Calebasse', coffret: 'Sac', tresor: 'Panier', grand_tresor: 'Jarre'
   };
-  // Current Wari plan lengths (RevenueCat promotional durations).
+  // Wari / Sanu passes paid by Mobile Money (premium_pass_catalog ids).
+  var PASS_NAMES = {
+    pass_wari_30: 'Wari pass · 30 days', pass_wari_90: 'Wari pass · 90 days',
+    pass_sanu_30: 'Sanu pass · 30 days', pass_sanu_90: 'Sanu pass · 90 days'
+  };
+  function tierName(tier) { return tier === 'sanu' ? 'Sanu' : 'Wari'; }
+  function isPass(p) { return p.product_kind === 'premium_pass'; }
+  function passLabel(p) {
+    return PASS_NAMES[p.pack_id || p.pass_id] ||
+      (tierName(p.pass_tier || p.tier) + ' pass · ' + (p.pass_days || p.days || '?') + ' days');
+  }
+  var STORE_NAMES = {
+    play_store: 'Google Play', app_store: 'App Store', mac_app_store: 'App Store',
+    promotional: 'pass, free days or support', stripe: 'Stripe'
+  };
+  // Current Wari and Sanu plan lengths (RevenueCat promotional durations).
   var WARI_DURATIONS = [
     ['monthly', '1 month'], ['three_month', '3 months'], ['six_month', '6 months'], ['yearly', '1 year']
   ];
@@ -231,6 +246,69 @@
     ]);
   }
 
+  // What RevenueCat says the learner has now.
+  function renderPremium(o) {
+    if (o.premium === undefined) return null; // older server
+    if (!o.premium) {
+      return el('div', { class: 'card' }, [
+        el('h2', { text: 'Wari / Sanu now' }),
+        el('p', { class: 'muted', text: (o.premium_error || 'RevenueCat did not answer') + '. Check RevenueCat directly.' })
+      ]);
+    }
+    var line = function (plan) {
+      var p = o.premium[plan] || {};
+      if (!p.active) return p.expiresAt ? 'No (ended ' + fmtDate(p.expiresAt) + ')' : 'No';
+      return 'Active' + (p.expiresAt ? ' until ' + fmtDate(p.expiresAt) : '') +
+        (p.store ? ' · ' + (STORE_NAMES[p.store] || p.store) : '');
+    };
+    return el('div', { class: 'card' }, [
+      el('h2', { text: 'Wari / Sanu now (RevenueCat)' }),
+      definitionList([['Wari', line('wari')], ['Sanu', line('sanu')]]),
+      el('p', { class: 'muted', text: 'Sanu includes everything in Wari.' })
+    ]);
+  }
+
+  // Passes paid by Mobile Money: the days owed and whether they arrived.
+  function renderPassGrants(o, attrs) {
+    var list = o.pass_grants || [];
+    if (!list.length) return null;
+    var msg = el('div', { class: 'msg' });
+    var say = sayIn(msg);
+    var waiting = list.filter(function (g) { return !g.applied_at; });
+    var rows = list.map(function (g) {
+      return el('tr', {}, [
+        el('td', { text: fmtDate(g.created_at) }),
+        el('td', { text: passLabel(g) }),
+        el('td', { text: g.planned_end_at ? 'until ' + fmtDate(g.planned_end_at) : '' }),
+        el('td', {}, [el('span', { class: 'tag', text: g.applied_at ? 'delivered' : 'waiting' })])
+      ]);
+    });
+    var btn = null;
+    if (waiting.length) {
+      btn = el('button', { type: 'button', class: 'primary', text: 'Deliver now' });
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        api({ op: 'deliver_passes', userId: o.user.id }).then(function (r) {
+          reload(attrs);
+          say(r.waitingGrants ? 'Still waiting (' + (r.reason || 'RevenueCat did not answer') + '). Try again in a minute.'
+            : 'Delivered. The learner sees it after reopening the app.', r.waitingGrants ? 'err' : 'ok');
+        }).catch(function (e) { say(e.message, 'err'); })
+          .then(function () { btn.disabled = false; });
+      });
+    }
+    var lastError = waiting.length && waiting[0].last_error ? ' Last error: ' + waiting[0].last_error + '.' : '';
+    return el('div', { class: 'card' + (waiting.length ? ' warn' : '') }, [
+      el('h2', { text: 'Passes (Wari / Sanu by Mobile Money)' }),
+      el('table', {}, [
+        el('tr', {}, [el('th', { text: 'Paid' }), el('th', { text: 'Pass' }), el('th', { text: 'Access' }), el('th', { text: 'Status' })])
+      ].concat(rows)),
+      waiting.length ? el('p', { class: 'muted', text: 'A paid pass has not reached the learner yet. It is delivered when ' +
+        'they open the app; "Deliver now" does it immediately. It can never add the days twice.' + lastError }) : null,
+      btn ? el('div', { class: 'row', style: 'margin-top:8px' }, [btn]) : null,
+      msg
+    ]);
+  }
+
   // Two clicks for every credit: the first arms the button, the second sends.
   function confirmButton(label, confirmLabel, run) {
     var btn = el('button', { type: 'button', class: 'primary', text: label });
@@ -274,7 +352,9 @@
       var action = null;
       if (!p.credited_at) {
         hasOpen = true;
-        action = confirmButton('Credit', function () { return 'Confirm +' + fmtNum(p.cauris) + ' Cauris'; }, {
+        action = confirmButton('Credit', function () {
+          return isPass(p) ? 'Confirm ' + passLabel(p) : 'Confirm +' + fmtNum(p.cauris) + ' Cauris';
+        }, {
           say: say,
           check: function () { return reason.value.trim().length < 12 ? 'Write a reason (12+ characters) first.' : ''; },
           go: function () {
@@ -282,15 +362,20 @@
               reason: reason.value.trim(), actor: actor(), conversationId: conversationId() })
               .then(function (r) {
                 reload(attrs);
-                return r.alreadyApplied ? 'This payment was already credited.'
-                  : 'Credited. New balance: ' + fmtNum(r.balance) + '.';
+                if (r.alreadyApplied) return 'This payment was already credited.';
+                if (isPass(p)) {
+                  var d = r.passDelivery;
+                  return d && d.appliedGrants ? passLabel(p) + ' given. The learner sees it after reopening the app.'
+                    : passLabel(p) + ' recorded; it will be delivered when the learner opens the app (or use "Deliver now").';
+                }
+                return 'Credited. New balance: ' + fmtNum(r.balance) + '.';
               });
           }
         });
       }
       return el('tr', {}, [
         el('td', { text: fmtDate(p.created_at) }),
-        el('td', { text: (PACK_NAMES[p.pack_id] || p.pack_id || '') + ' · ' + (p.provider || '') }),
+        el('td', { text: (isPass(p) ? passLabel(p) : (PACK_NAMES[p.pack_id] || p.pack_id || '')) + ' · ' + (p.provider || '') }),
         el('td', { class: 'num', text: fmtNum(p.amount) + ' ' + (p.currency || '') }),
         el('td', {}, [el('span', { class: 'tag', text: p.credited_at ? 'credited' : (p.status || '') })]),
         el('td', {}, [action])
@@ -299,11 +384,11 @@
     return el('div', { class: 'card' }, [
       el('h2', { text: 'Mobile Money payments' }),
       el('table', {}, [
-        el('tr', {}, [el('th', { text: 'When' }), el('th', { text: 'Pack' }), el('th', { class: 'num', text: 'Paid' }),
+        el('tr', {}, [el('th', { text: 'When' }), el('th', { text: 'Pack or pass' }), el('th', { class: 'num', text: 'Paid' }),
           el('th', { text: 'Status' }), el('th', {})])
       ].concat(rows)),
       hasOpen ? el('p', { class: 'muted', text: 'Only credit a payment after checking it succeeded in the Orange Money or ' +
-        'pawaPay dashboard. The learner gets that payment\'s own pack.' }) : null,
+        'pawaPay dashboard. The learner gets that payment\'s own pack or pass.' }) : null,
       hasOpen ? reason : null,
       msg
     ]);
@@ -356,23 +441,29 @@
     var select = el('select', {}, WARI_DURATIONS.map(function (d) {
       return el('option', { value: d[0], text: d[1] });
     }));
+    var plan = el('select', {}, [
+      el('option', { value: 'wari', text: 'Wari' }), el('option', { value: 'sanu', text: 'Sanu' })
+    ]);
+    var planName = function () { return tierName(plan.value); };
     var reason = el('input', { placeholder: 'Reason, e.g. “Paid Wari, store never activated it”' });
     var msg = el('div', { class: 'msg' });
     var say = sayIn(msg);
     var grantId = 'support-grant:' + crypto.randomUUID();
-    var btn = confirmButton('Give Wari', function () {
-      return 'Confirm Wari for ' + select.options[select.selectedIndex].text;
+    var btn = confirmButton('Give plan', function () {
+      return 'Confirm ' + planName() + ' for ' + select.options[select.selectedIndex].text;
     }, {
       say: say,
       check: function () { return reason.value.trim().length < 12 ? 'Write a reason (12+ characters).' : ''; },
       go: function () {
-        return api({ op: 'grant_wari', userId: o.user.id, duration: select.value, grantId: grantId,
+        var given = planName();
+        return api({ op: plan.value === 'sanu' ? 'grant_sanu' : 'grant_wari', userId: o.user.id,
+          duration: select.value, grantId: grantId,
           reason: reason.value.trim(), actor: actor(), conversationId: conversationId() })
           .then(function (r) {
             grantId = 'support-grant:' + crypto.randomUUID();
             reload(attrs);
             return r.alreadyApplied ? 'Already given; nothing changed.'
-              : 'Wari active' + (r.wariExpiresAt ? ' until ' + fmtDate(r.wariExpiresAt) : '') +
+              : given + ' active' + ((r.expiresAt || r.wariExpiresAt) ? ' until ' + fmtDate(r.expiresAt || r.wariExpiresAt) : '') +
                 '. The learner sees it after reopening the app.';
           });
       }
@@ -380,13 +471,15 @@
     var status = attrs && attrs.wari_active === 'true' ? 'Wari is active on their phone.'
       : attrs && attrs.wari_active === 'false' ? 'Wari is not active on their phone.' : '';
     return el('div', { class: 'card' }, [
-      el('h2', { text: 'Wari' }),
+      el('h2', { text: 'Give Wari or Sanu' }),
       el('p', { class: 'muted', text: (status ? status + ' ' : '') +
-        'Use only when Wari was paid but not activated, after checking RevenueCat. Sanu will be added when it launches.' }),
+        'Use only when a store subscription was paid but not activated, after checking RevenueCat. ' +
+        'For a Mobile Money pass, credit its payment above instead.' }),
       el('div', { class: 'two' }, [
-        el('div', {}, [el('label', { text: 'Length' }), select]),
-        el('div', {}, [el('label', { text: 'Reason (kept in the audit log)' }), reason])
+        el('div', {}, [el('label', { text: 'Plan' }), plan]),
+        el('div', {}, [el('label', { text: 'Length' }), select])
       ]),
+      el('label', { text: 'Reason (kept in the audit log)' }), reason,
       el('div', { class: 'row', style: 'margin-top:8px' }, [btn]),
       msg
     ]);
@@ -396,8 +489,13 @@
     var list = o.support_actions || [];
     if (!list.length) return null;
     var label = function (a) {
-      if (a.action === 'entitlement_grant') return 'Wari ' + (a.duration || '') + (a.status === 'pending' ? ' (pending)' : '');
-      if (a.action === 'mobile_money_payment_credit') return 'Mobile Money +' + fmtNum(a.cauris) + ' Cauris';
+      if (a.action === 'entitlement_grant') {
+        return (a.entitlement === 'donniya_sanu' ? 'Sanu ' : 'Wari ') + (a.duration || '') + (a.status === 'pending' ? ' (pending)' : '');
+      }
+      if (a.action === 'mobile_money_payment_credit') {
+        return PASS_NAMES[a.pack_id] ? 'Mobile Money · ' + PASS_NAMES[a.pack_id]
+          : 'Mobile Money +' + fmtNum(a.cauris) + ' Cauris';
+      }
       return (PACK_NAMES[a.pack_id] || a.pack_id || 'Pack') + ' +' + fmtNum(a.cauris) + ' Cauris';
     };
     return el('div', { class: 'card' }, [
@@ -449,8 +547,8 @@
       }
       status('');
       current = { overview: o, attrs: attrs };
-      [renderAccount(o), renderWallet(o), renderPayments(o, attrs), renderStorePack(o, attrs),
-        renderWari(o, attrs), renderHistory(o)]
+      [renderAccount(o), renderPremium(o), renderWallet(o), renderPassGrants(o, attrs), renderPayments(o, attrs),
+        renderStorePack(o, attrs), renderWari(o, attrs), renderHistory(o)]
         .forEach(function (n) { if (n) app.appendChild(n); });
     }).catch(function (e) {
       if (mine !== loading) return;
